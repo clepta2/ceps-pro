@@ -51,7 +51,7 @@ curl -X GET "https://ceps-pro-api.vicknovais03.workers.dev/api/validar-cep?cep=0
 ## 🛡️ Rate Limiting & Proteção de Cotas
 
 - **Plano Gratuito / Básico:** até 60 requisições por janela de 60 segundos no isolate.
-- **Plano Pro / Enterprise (`x-api-key`):** Até 300 requisições/minuto.
+- **Plano Pro / Enterprise (`x-api-key`):** Até 300 requisições/minuto. A chave só vale se for o segredo configurado no ambiente do Worker (`API_KEY`/`PRO_KEY`), enviada por header — prefixo inventado não eleva plano e chave em query string é ignorada. Lote custa 1 por item e busca reversa custa 5 no limite por IP.
 - O contador em memória não é uma cota diária global e não é compartilhado entre todos os isolates/locais de borda da Cloudflare. A API retorna `429 Too Many Requests` com cabeçalho `Retry-After` quando o contador daquele isolate excede o limite.
 
 ---

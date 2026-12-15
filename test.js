@@ -85,6 +85,21 @@ assert(limiteResponse.status === 413, 'O lote gratuito acima de cinco itens é r
 const metodoResponse = await worker.fetch(new Request('https://api.test/api/cep/lote'), {});
 assert(metodoResponse.status === 405, 'A rota de lote exige POST');
 
+
+// 4. Antiabuso: chave falsa por prefixo não eleva plano
+console.log('\n--- 4. Antiabuso ---');
+const healthFake = await worker.fetch(new Request('https://api.test/health', { headers: { 'x-api-key': 'cep_live_falso123456', 'CF-Connecting-IP': '203.0.113.10' } }), {});
+const healthFakeBody = await healthFake.json();
+assert(healthFake.headers.get('cache-control') === 'no-store', 'Health sem cache (no-store)');
+assert(!('autenticado' in healthFakeBody), 'Health não expõe autenticado/plano');
+const loteFake = await worker.fetch(new Request('https://api.test/api/cep/lote', {
+  method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': 'cep_live_falso123456', 'CF-Connecting-IP': '203.0.113.11' },
+  body: JSON.stringify({ ceps: Array(6).fill('01310100') })
+}), {});
+assert(loteFake.status === 413, 'Chave falsa por prefixo continua no limite gratuito do lote');
+const buscaInvalida = await worker.fetch(new Request('https://api.test/api/cep/busca?uf=SP&cidade=A&logradouro=B', { headers: { 'CF-Connecting-IP': '203.0.113.12' } }), {});
+assert(buscaInvalida.status === 400, 'Busca reversa exige termos mínimos (sem chamar upstream)');
+
 console.log(`\n📊 Resultado: ${passed} passaram, ${failed} falharam.\n`);
 
 if (failed > 0) {
