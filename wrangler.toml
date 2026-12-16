@@ -3,12 +3,37 @@ main = "worker.js"
 compatibility_date = "2026-10-01"
 workers_dev = true
 
+# Alinhado ao Worker vivo v19 (deployment
+# 6ed0dc73-1dc0-45b9-bde0-73070eaea162) em 2026-12-15.
+# Observability/redact declarados aqui: as settings vivas consultadas
+# nao os listavam apos os uploads recentes; publicar do repo os restaura.
+# Sem redact_query_string, publicar do repo voltaria a gravar a
+# query string nos logs. Ver docs/wrangler-vivo-v13.md.
 [observability]
 enabled = true
+head_sampling_rate = 1
+redact_query_string = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+invocation_logs = true
+
+[observability.traces]
+enabled = false
+persist = true
+head_sampling_rate = 1
 
 [[kv_namespaces]]
 binding = "CEPS_KV"
 id = "c7f0f2a22f9b4fc8ba045671ed6797f8"
+
+# Shards de CEP (NNN.json.gz + manifesto) lidos pelo worker.js vivo.
+# Sem este binding, publicar do repo derruba a leitura de shards.
+[[kv_namespaces]]
+binding = "CEPS_SHARDS_KV"
+id = "7e0e0370077848648c9a2f37c4f61888"
 
 [vars]
 SERVICE_NAME = "Ceps Pro API"

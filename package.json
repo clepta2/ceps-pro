@@ -2,7 +2,7 @@
   "name": "ceps-pro",
   "version": "1.0.0",
   "type": "module",
-  "description": "SDK e API Oficial de Consulta Postal de CEPs e Geolog (100% Brasil) na Cloudflare Edge Anycast (<2ms).",
+  "description": "SDK e API de consulta de CEP e geolog de municípios do Brasil no Cloudflare Workers, sem chave obrigatória.",
   "main": "ceps-pro.js",
   "scripts": {
     "test": "node test.js",
