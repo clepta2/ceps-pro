@@ -3,8 +3,7 @@ main = "worker.js"
 compatibility_date = "2026-10-01"
 workers_dev = true
 
-# Alinhado ao Worker vivo v19 (deployment
-# 6ed0dc73-1dc0-45b9-bde0-73070eaea162) em 2026-12-15.
+# Alinhado ao Worker vivo (deployment 7e961957) em 2026-12-15.
 # Observability/redact declarados aqui: as settings vivas consultadas
 # nao os listavam apos os uploads recentes; publicar do repo os restaura.
 # Sem redact_query_string, publicar do repo voltaria a gravar a

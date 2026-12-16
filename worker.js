@@ -10,7 +10,7 @@
  */
 
 import { GEO_MUNICIPIOS_IBGE, GEO_MUNICIPIOS_NOME } from './municipios_geo.js';
-import { STYLES_CSS, HTML_INDEX, OZPRO_MARK_SVG } from './site-assets.js';
+import { STYLES_CSS, HTML_INDEX, CEPS_MARK_SVG } from './site-assets.js';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -384,7 +384,7 @@ const workerInner = {
     if (request.method !== 'GET' && request.method !== 'POST') {
       return new Response(JSON.stringify({ ok: false, error: 'Método não permitido.' }), {
         status: 405,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Allow': 'GET, POST, OPTIONS', ...CORS_HEADERS }
       });
     }
 
@@ -434,8 +434,8 @@ const workerInner = {
 
     // Sem cache HTTP compartilhado da API: a resposta traz auditoria/plano
     // do solicitante. Cache verdadeiro fica em RAM/KV no servidor.
-    // ── ROTA: ARQUIVOS ESTÁTICOS DO SITE PRÓPRIO (TEMPLATE PONTE API MARKETPLACE) ──
-    if (pathname === '/styles.css' || pathname === '/ponte-suite.css') {
+    // ── ROTA: ARQUIVOS ESTÁTICOS DO SITE PRÓPRIO ──
+    if (pathname === '/styles.css' || pathname === '/suite.css') {
       return new Response(STYLES_CSS, {
         headers: {
           ...CORS_HEADERS,
@@ -445,8 +445,8 @@ const workerInner = {
       });
     }
 
-    if (pathname === '/brand/ozpro-mark.svg') {
-      return new Response(OZPRO_MARK_SVG, {
+    if (pathname === '/brand/ceps-mark.svg') {
+      return new Response(CEPS_MARK_SVG, {
         headers: {
           ...CORS_HEADERS,
           'Content-Type': 'image/svg+xml; charset=utf-8',
@@ -519,7 +519,7 @@ const workerInner = {
       if (request.method !== 'POST') {
         return new Response(JSON.stringify({ ok: false, error: 'Use POST com um array "ceps".' }), {
           status: 405,
-          headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+          headers: { 'Content-Type': 'application/json; charset=utf-8', 'Allow': 'POST, OPTIONS', ...CORS_HEADERS }
         });
       }
 
@@ -850,7 +850,6 @@ export default {
       headers.set('X-RateLimit-Reset', String(Math.max(1, Math.ceil((rl.resetAt - Date.now()) / 1000))));
       headers.set('X-Content-Type-Options', 'nosniff');
       if (response.status === 429) headers.set('Retry-After', headers.get('X-RateLimit-Reset'));
-      if (response.status === 405 && !headers.has('Allow')) headers.set('Allow', 'GET, POST, OPTIONS');
       if (response.status >= 400 && !headers.get('Cache-Control')) headers.set('Cache-Control', 'no-store');
       for (const [k, v] of Object.entries(extra)) headers.set(k, v);
       return new Response(response.body, { status: response.status, headers });

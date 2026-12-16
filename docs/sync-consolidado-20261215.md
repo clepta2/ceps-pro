@@ -6,8 +6,8 @@ neste lote, sem merge automático, nenhum segredo neste documento.
 ## Vivo conferido (Cloudflare, só leitura)
 
 - Worker `ceps-pro-api` (`ceps-pro-api.vicknovais03.workers.dev`),
-  versão v19 `98a20c22-71ac-4695-bbea-f5faedaa9c1a`, deployment
-  `6ed0dc73-1dc0-45b9-bde0-73070eaea162` a 100%.
+  deployment `7e961957` a 100% (versão `b9abf4d7`), incluindo a
+  landing sem marca legada publicada em seguida à primeira conferência.
 - Módulos vivos baixados e comparados: `worker.js` e `site-assets.js`
   divergiam do branch `sync/vivo-v13` (v13) e foram sincronizados do
   vivo; `municipios_geo.js` já era idêntico ao da `main`.
@@ -24,9 +24,9 @@ neste lote, sem merge automático, nenhum segredo neste documento.
 
 ## O que este PR consolida
 
-- `worker.js`/`site-assets.js` do vivo v19. Único delta repo > vivo:
-  `Allow: GET, POST, OPTIONS` nas respostas `405` (o vivo ainda não
-  manda esse header; entra no próximo deploy aprovado, sem regressão).
+- `worker.js`/`site-assets.js` exatamente como no vivo atual
+  (landing sem marca legada, rotas `/suite.css` e
+  `/brand/ceps-mark.svg`, `Allow` nas respostas `405`).
 - `wrangler.toml` com `CEPS_SHARDS_KV` e observability com
   `redact_query_string=true` (publicar do repo restaura o redact).
 - README/LICENSE/package verdadeiros: sem chave obrigatória, sem
@@ -40,10 +40,9 @@ neste lote, sem merge automático, nenhum segredo neste documento.
 - Antes de merge/deploy: confirmar Workers Builds (merge publica?),
   backup dos 877 shards fora do KV (repo não recria a base) e validar
   na rota real após publicar (`/health`, CEP shards, lote 6 = 413).
-- Resíduo no vivo/repo: rotas e assets legados de marca
-  (`/ponte-suite.css`, `/brand/ozpro-mark.svg`, título da landing).
-  Limpar exige deploy próprio aprovado; não foi mexido para o repo
-  não divergir do vivo além do `Allow` declarado acima.
+- Assets soltos do repo (`index.html`, `ponte-icons.js`,
+  `ponte-suite.css`, `styles.css`) não são módulos vivos; publicar
+  site a partir do repo os traria de volta. Limpeza separada.
 - Rate limit segue por isolate (não é cota global); binding de rate
   limiting por colo é o próximo passo se quiser teto compartilhado.
 
