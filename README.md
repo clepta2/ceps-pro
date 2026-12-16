@@ -1,63 +1,82 @@
-# 📍 CEP & Geolog Pro — Edge Postal & Geolocation API
+# 📍 CEP & Geolog Pro
 
-> **Microsserviço de Alta Frequência em Cloudflare Edge (<2ms)**  
-> Consulta CEP pelo KV quando populado, com fallback para BrasilAPI e ViaCEP. A disponibilidade de uma base DNE/CNEFE própria completa não está confirmada.
-> Geolog complementado por dados municipais integrados e pelos provedores de consulta.
-> **Hash Criptográfico de Auditoria (SHA-256)** em cada requisição para conformidade estrita com a LGPD.
+> **API de CEP no Cloudflare Workers, sem chave obrigatória.**
+> Consulta na base própria em shards KV (IBGE CNEFE 2022, divulgação 2024,
+> mesclada com DNE/OpenCEP; base gerada em 2026-11-11, 877 shards),
+> sem fallback externo. Geolog de municípios integrado ao Worker.
 
-[![Status](https://img.shields.io/badge/Status-Cloudflare%20Edge%20API-success.svg)](#)
-[![Latency](https://img.shields.io/badge/Latency-sub--2ms-10b981.svg)](#)
-[![Audit](https://img.shields.io/badge/Audit-SHA--256%20LGPD-38bdf8.svg)](#)
+[![CI](https://github.com/clepta2/ceps-pro/actions/workflows/ci.yml/badge.svg)](https://github.com/clepta2/ceps-pro/actions/workflows/ci.yml)
+[![JavaScript](https://img.shields.io/badge/JavaScript-ES%20Modules-yellow.svg)](#)
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-orange.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/Version-1.0.0-informational.svg)](package.json)
 
 ---
 
-## ⚡ Endpoints Oficiais em Produção
+## Endpoints em produção
 
-Base URL Oficial de Borda (Cloudflare Anycast):  
-👉 **`https://ceps-pro-api.vicknovais03.workers.dev`**
+Base URL: **`https://ceps-pro-api.vicknovais03.workers.dev`**
 
-### 1. Consulta Completa de CEP & Geolog (GET & POST)
 ```bash
 # Consulta por CEP
-curl -X GET "https://ceps-pro-api.vicknovais03.workers.dev/api/cep/01310100"
+curl "https://ceps-pro-api.vicknovais03.workers.dev/api/cep/01310100"
 
-# Consulta com validação física do número da casa na rua
-curl -X GET "https://ceps-pro-api.vicknovais03.workers.dev/api/cep/01310100?num=1000"
+# Consulta com validação do número na rua
+curl "https://ceps-pro-api.vicknovais03.workers.dev/api/cep/01310100?num=1000"
 
-# Consulta via POST (JSON)
+# Consulta via POST (JSON, sem mutação)
 curl -X POST "https://ceps-pro-api.vicknovais03.workers.dev/api/cep" \
   -H "Content-Type: application/json" \
   -d '{"cep": "01310-100", "num": "1000"}'
-```
 
-### Consulta de CEPs em lote
-Envie somente os CEPs desejados. O limite é de 50 CEPs por requisição no plano Pro e 5 no gratuito:
-```bash
+# Lote: até 5 CEPs por requisição sem chave
 curl -X POST "https://ceps-pro-api.vicknovais03.workers.dev/api/cep/lote" \
   -H "Content-Type: application/json" \
-  -H "x-api-key: SUA_CHAVE_PRO" \
   -d '{"ceps":["01310-100","20031-170"]}'
+
+# Validação estrutural
+curl "https://ceps-pro-api.vicknovais03.workers.dev/api/validar-cep?cep=01310-100"
+
+# Saúde e fonte/data da base
+curl "https://ceps-pro-api.vicknovais03.workers.dev/health"
 ```
-Cada CEP enviado recebe seu próprio resultado ou erro; o endpoint não envia outros registros.
 
-### 2. Validação Estrutural Rápida (<1ms, sem chamada externa)
-```bash
-curl -X GET "https://ceps-pro-api.vicknovais03.workers.dev/api/validar-cep?cep=01310-100"
+CEP genérico de localidade pode voltar parcial (cidade/UF da base
+própria, sem logradouro), sinalizado na resposta. CEP não localizado
+responde `404`.
+
+## SDK cliente
+
+`ceps-pro.js` neste repositório é o cliente JavaScript (ESM), sem chave:
+
+```javascript
+import { CepsPro } from './ceps-pro.js';
+
+const ceps = new CepsPro();
+const endereco = await ceps.consultarCep('01310-100');
 ```
 
----
+## Rate limiting e antiabuso
 
-## 🛡️ Rate Limiting & Proteção de Cotas
+- **Leitura sem chave obrigatória**: 60 requisições/minuto por IP
+  (`/health` tem balde próprio de 120/minuto); lote e busca custam mais
+  tokens. Toda resposta traz `X-RateLimit-Limit/Remaining/Reset`.
+- Chave falsa (inclusive com prefixo conhecido) **não eleva** limite nem
+  tamanho de lote; só eleva uma chave exatamente igual a um segredo
+  configurado no Worker, se houver.
+- Métodos indevidos (`PUT`/`DELETE`/`PATCH`) respondem `405` com
+  `Allow: GET, POST, OPTIONS` e `Cache-Control: no-store`.
+- O contador é local por isolate da Cloudflare, não uma cota global.
+  Ao exceder, a API responde `429` com `Retry-After`.
+- A resposta de consulta é `private` (traz auditoria do solicitante);
+  o cache compartilhado guarda só o payload público do CEP.
 
-- **Plano Gratuito / Básico:** até 60 requisições por janela de 60 segundos no isolate.
-- **Plano Pro / Enterprise (`x-api-key`):** Até 300 requisições/minuto.
-- O contador em memória não é uma cota diária global e não é compartilhado entre todos os isolates/locais de borda da Cloudflare. A API retorna `429 Too Many Requests` com cabeçalho `Retry-After` quando o contador daquele isolate excede o limite.
-
----
-
-## 🧪 Bateria de Testes
+## Testes
 
 ```bash
 npm test
 ```
+
+## Licença
+
+MIT. Veja [LICENSE](LICENSE). Copyright (c) 2026 clepta2.

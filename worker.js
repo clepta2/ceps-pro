@@ -10,13 +10,14 @@
  */
 
 import { GEO_MUNICIPIOS_IBGE, GEO_MUNICIPIOS_NOME } from './municipios_geo.js';
-import { STYLES_CSS, HTML_INDEX, OZPRO_MARK_SVG } from './site-assets.js';
+import { STYLES_CSS, HTML_INDEX, CEPS_MARK_SVG } from './site-assets.js';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key',
-  'Access-Control-Max-Age': '86400'
+  'Access-Control-Max-Age': '86400',
+  'Access-Control-Expose-Headers': 'X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After, X-Cache, X-Audit-Hash'
 };
 
 // ─── Tabela Oficial de Faixas de CEP dos Correios por Estado e Região ──────
@@ -112,20 +113,52 @@ function saveToMemoryCache(cepLimpo, data) {
 // ─── Rate Limiter local por isolate (não representa uma cota diária global) ───
 const ipBuckets = new Map();
 
-function checkRateLimit(ipOrKey, limit = 60, windowMs = 60000) {
+// Cache negativo só em RAM (nunca no KV, para enumeração não encher o KV).
+const NEGATIVE_CACHE = new Map();
+const NEGATIVE_TTL_MS = 10 * 60 * 1000;
+function isNegativeCached(key) {
+  const exp = NEGATIVE_CACHE.get(key);
+  if (!exp) return false;
+  if (Date.now() > exp) { NEGATIVE_CACHE.delete(key); return false; }
+  return true;
+}
+function saveNegativeCache(key) {
+  if (NEGATIVE_CACHE.size >= 5000) NEGATIVE_CACHE.delete(NEGATIVE_CACHE.keys().next().value);
+  NEGATIVE_CACHE.set(key, Date.now() + NEGATIVE_TTL_MS);
+}
+// Chave Pro só vale se for exatamente um segredo configurado no ambiente.
+// Prefixo (ex.: *_live_*) NÃO eleva plano: qualquer um inventaria uma chave.
+function timingSafeEqualStr(a, b) {
+  const x = String(a || ''); const y = String(b || '');
+  if (!x || !y || x.length !== y.length) return false;
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x.charCodeAt(i) ^ y.charCodeAt(i);
+  return diff === 0;
+}
+function isProKey(cleanKey, env, secretNames) {
+  if (!cleanKey || !env) return false;
+  return secretNames.some((name) => timingSafeEqualStr(cleanKey, env[name]));
+}
+function kvPutBackground(env, binding, key, value, ctx) {
+  if (!env || !env[binding]) return;
+  let put; try { put = Promise.resolve(env[binding].put(key, value, { expirationTtl: 2592000 })).catch(() => {}); } catch (_) { return; }
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(put);
+}
+
+function checkRateLimit(ipOrKey, limit = 60, windowMs = 60000, cost = 1) {
   const now = Date.now();
   let entry = ipBuckets.get(ipOrKey);
   if (!entry || now > entry.resetAt) {
-    entry = { count: 1, resetAt: now + windowMs };
+    entry = { count: cost, resetAt: now + windowMs };
     ipBuckets.set(ipOrKey, entry);
     if (ipBuckets.size > 10000) {
       for (const [k, v] of ipBuckets) {
         if (now > v.resetAt) ipBuckets.delete(k);
       }
     }
-    return { ok: true, remaining: limit - 1, resetAt: entry.resetAt };
+    return { ok: entry.count <= limit, remaining: Math.max(0, limit - entry.count), resetAt: entry.resetAt };
   }
-  entry.count++;
+  entry.count += cost;
   if (entry.count > limit) {
     return { ok: false, remaining: 0, resetAt: entry.resetAt };
   }
@@ -184,19 +217,13 @@ export function validarCepEstrutura(rawInput) {
 
 // ─── Hash Criptográfico de Auditoria LGPD (SHA-256) ───
 export async function gerarHashAuditoria(tipo, termo, request) {
+  // Sem IP, sem chave e sem termo no hash: o formato antigo era reversível
+  // por força bruta (termo e timestamp iam em claro junto do hash).
   const ts = Date.now();
-  const ip = request?.headers?.get('cf-connecting-ip') || request?.headers?.get('x-real-ip') || '127.0.0.1';
-  const apiKey = request?.headers?.get('x-api-key') || '';
-
-  const msgAudit = `${tipo}:${termo}:${ip}:${apiKey}:${ts}`;
-  const msgBytes = new TextEncoder().encode(msgAudit);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', msgBytes);
-  const hashHex = Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
-
+  const aleatorio = crypto.randomUUID().replace(/-/g, '');
   return {
-    hash: `aud_${tipo}_${termo}_${ts}_${hashHex.slice(0, 12)}`,
-    ipAnonimizado: `ip_${hashHex.slice(12, 28)}`,
-    solicitante: apiKey ? `apikey_${apiKey.slice(0, 6)}...` : 'anonimo_publico',
+    hash: `aud_${tipo}_${ts}_${aleatorio.slice(0, 16)}`,
+    solicitante: 'anonimo_publico',
     timestamp: new Date(ts).toISOString()
   };
 }
@@ -250,13 +277,48 @@ function enriquecerGeolog(dados, cepLimpo) {
   };
 }
 
+
+// ─── Shards KV (ceps-shards): NNN.json.gz por prefixo de 3 dígitos ───
+// Formato: { "01310100": { l, b, u, c, i, n[] }, ... } (logradouro, bairro, uf, cidade, ibge)
+const SHARD_CACHE = new Map();
+async function buscarShardCep(cepLimpo, env) {
+  if (!env || !env.CEPS_SHARDS_KV) return null;
+  const prefixo = cepLimpo.slice(0, 3);
+  let shard = SHARD_CACHE.get(prefixo);
+  if (!shard) {
+    const buf = await env.CEPS_SHARDS_KV.get(`${prefixo}.json.gz`, 'arrayBuffer');
+    if (!buf) return null;
+    const stream = new Response(buf).body.pipeThrough(new DecompressionStream('gzip'));
+    shard = await new Response(stream).json();
+    if (SHARD_CACHE.size >= 32) SHARD_CACHE.delete(SHARD_CACHE.keys().next().value);
+    SHARD_CACHE.set(prefixo, shard);
+  }
+  const hit = shard && shard[cepLimpo];
+  if (!hit) return null;
+  return {
+    logradouro: hit.l || '', bairro: hit.b || '', cidade: hit.c || '',
+    uf: hit.u || '', ibge: hit.i || null, fonte: 'ceps_shards_kv'
+  };
+}
+
 // ─── Pipeline de Resolução de CEP ───
-async function resolverCep(cepLimpo, env) {
+async function resolverCep(cepLimpo, env, ctx) {
+  if (isNegativeCached(cepLimpo)) return null;
   // 1. RAM Cache (0ms)
   const cached = getFromMemoryCache(cepLimpo);
   if (cached) return { ...cached, fonte: 'edge_ram_cache' };
 
-  // 2. Cloudflare KV (<2ms)
+  // 2. Shard KV próprio (base soberana); miss/erro cai no fluxo atual
+  try {
+    const shardRaw = await buscarShardCep(cepLimpo, env);
+    if (shardRaw) {
+      const enriched = enriquecerGeolog(shardRaw, cepLimpo);
+      saveToMemoryCache(cepLimpo, enriched);
+      return enriched;
+    }
+  } catch (_) {}
+
+  // 3. Cloudflare KV cache (<2ms)
   if (env && env.CEPS_KV) {
     try {
       const kvVal = await env.CEPS_KV.get(cepLimpo, 'json');
@@ -268,80 +330,45 @@ async function resolverCep(cepLimpo, env) {
     } catch (_) {}
   }
 
-  // 3. Fallback em Tempo Real (BrasilAPI)
+
+  // 3.1 CEP generico/localidade nao listado: cidade/UF pela maioria do shard proprio
   try {
-    const liveRes = await fetch(`https://brasilapi.com.br/api/cep/v2/${cepLimpo}`, {
-      headers: { 'User-Agent': 'CepsPro-Edge-Anycast/1.0' },
-      signal: AbortSignal.timeout(4000)
-    });
-
-    if (liveRes.ok) {
-      const json = await liveRes.json();
-      const raw = {
-        logradouro: json.street || '',
-        bairro: json.neighborhood || '',
-        cidade: json.city || '',
-        uf: json.state || '',
-        ibge: json.ibge || null,
-        coordenadas: (json.location && json.location.coordinates) ? {
-          latitude: Number(json.location.coordinates.latitude),
-          longitude: Number(json.location.coordinates.longitude)
-        } : null,
-        fonte: 'brasilapi_live'
-      };
-
-      const enriched = enriquecerGeolog(raw, cepLimpo);
-      saveToMemoryCache(cepLimpo, enriched);
-
-      if (env && env.CEPS_KV) {
-        try {
-          await env.CEPS_KV.put(cepLimpo, JSON.stringify(enriched), { expirationTtl: 2592000 });
-        } catch (_) {}
+    const prefixo = cepLimpo.slice(0,3);
+    let shard = SHARD_CACHE.get(prefixo);
+    if (!shard && env && env.CEPS_SHARDS_KV) {
+      const buf = await env.CEPS_SHARDS_KV.get(`${prefixo}.json.gz`, 'arrayBuffer');
+      if (buf) {
+        const stream = new Response(buf).body.pipeThrough(new DecompressionStream('gzip'));
+        shard = await new Response(stream).json();
+        if (SHARD_CACHE.size >= 32) SHARD_CACHE.delete(SHARD_CACHE.keys().next().value);
+        SHARD_CACHE.set(prefixo, shard);
       }
-
-      return enriched;
     }
-  } catch (_) {}
-
-  // 4. Fallback Secundário (ViaCEP)
-  try {
-    const viaRes = await fetch(`https://viacep.com.br/ws/${cepLimpo}/json/`, {
-      headers: { 'User-Agent': 'CepsPro-Edge-Anycast/1.0' },
-      signal: AbortSignal.timeout(4000)
-    });
-
-    if (viaRes.ok) {
-      const viaJson = await viaRes.json();
-      if (!viaJson.erro) {
-        const raw = {
-          logradouro: viaJson.logradouro || '',
-          complemento: viaJson.complemento || '',
-          bairro: viaJson.bairro || '',
-          cidade: viaJson.localidade || '',
-          uf: viaJson.uf || '',
-          ibge: viaJson.ibge || null,
-          ddd: viaJson.ddd || null,
-          fonte: 'viacep_live'
-        };
-
-        const enriched = enriquecerGeolog(raw, cepLimpo);
-        saveToMemoryCache(cepLimpo, enriched);
-
-        if (env && env.CEPS_KV) {
-          try {
-            await env.CEPS_KV.put(cepLimpo, JSON.stringify(enriched), { expirationTtl: 2592000 });
-          } catch (_) {}
-        }
-
+    if (shard) {
+      const cont = {}; let total = 0;
+      for (const hit of Object.values(shard)) {
+        if (!hit || !hit.c || !hit.u) continue;
+        const key = hit.c + '|' + hit.u + '|' + (hit.i || '');
+        cont[key] = (cont[key] || 0) + 1; total++;
+      }
+      let melhor = null, melhorN = 0;
+      for (const [key,n] of Object.entries(cont)) if (n > melhorN) { melhor = key; melhorN = n; }
+      if (melhor && total >= 20 && melhorN / total >= 0.7) {
+        const [cidade, uf, ibge] = melhor.split('|');
+        const enriched = enriquecerGeolog({ logradouro: '', bairro: '', cidade, uf, ibge: ibge || null, fonte: 'ceps_shards_faixa' }, cepLimpo);
+        enriched.parcial = true;
+        enriched.aviso = 'CEP generico da localidade: cidade/UF da base propria, logradouro nao listado.';
         return enriched;
       }
     }
   } catch (_) {}
 
+  // 4. Sem fallback externo: base propria (shards KV + KV cache) ou nao localizado.
+  saveNegativeCache(cepLimpo);
   return null;
 }
 
-export default {
+const workerInner = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const pathname = url.pathname.replace(/\/$/, '') || '/';
@@ -357,10 +384,15 @@ export default {
     if (request.method !== 'GET' && request.method !== 'POST') {
       return new Response(JSON.stringify({ ok: false, error: 'Método não permitido.' }), {
         status: 405,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Allow': 'GET, POST, OPTIONS', ...CORS_HEADERS }
       });
     }
 
+    if (Number(request.headers.get('content-length') || 0) > 16384) {
+      return new Response(JSON.stringify({ ok: false, error: 'Corpo da requisição muito grande.' }), {
+        status: 413, headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+      });
+    }
     let bodyJson = null;
     if (request.method === 'POST') {
       try {
@@ -369,25 +401,21 @@ export default {
     }
 
     // O contador é local ao isolate; lotes permitem várias consultas por requisição.
+    // Chave só por header: query string vaza em log, cache e histórico.
     const apiKey = request.headers.get('x-api-key') ||
-                   request.headers.get('Authorization')?.replace(/^Bearer\s+/i, '') ||
-                   url.searchParams.get('api_key') ||
-                   url.searchParams.get('key') || '';
+                   request.headers.get('Authorization')?.replace(/^Bearer\s+/i, '') || '';
     const cleanKey = String(apiKey).trim();
-    const isPro = Boolean(
-      cleanKey && (
-        cleanKey.startsWith('cep_live_') || 
-        cleanKey.startsWith('cep_pro_') || 
-        cleanKey.startsWith('cep_master_') || 
-        cleanKey.startsWith('pnt_live_') ||
-        (env && (env.API_KEY === cleanKey || env.PRO_KEY === cleanKey))
-      ) && cleanKey.length >= 16
-    );
-    const clientIp = request.headers.get('CF-Connecting-IP') || request.headers.get('x-real-ip') || '127.0.0.1';
+    const isPro = isProKey(cleanKey, env, ['API_KEY', 'PRO_KEY']);
+    // Só CF-Connecting-IP (x-real-ip é forjável fora da Cloudflare).
+    // Balde sempre por IP: trocar de chave falsa não zera o limite.
+    const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
     const maxReqs = isPro ? 300 : 60;
-    const rl = checkRateLimit(isPro ? apiKey : clientIp, maxReqs, 60000);
+    const isHealth = pathname === '/health' || pathname === '/status';
+    const rl = isHealth
+      ? checkRateLimit(`health:${clientIp}`, 120, 60000)
+      : checkRateLimit(clientIp, maxReqs, 60000);
 
-    if (!rl.ok && pathname !== '/health' && pathname !== '/status' && pathname !== '/' && pathname !== '/demo') {
+    if (!rl.ok && pathname !== '/' && pathname !== '/demo') {
       return new Response(JSON.stringify({
         ok: false,
         error: 'Limite temporário de requisições excedido. Aguarde o período indicado em Retry-After.',
@@ -404,23 +432,10 @@ export default {
       });
     }
 
-    // 3.1 Verifica??o de Cache Anycast Nativo Cloudflare (Sub-2ms)
-    const hasEdgeCache = typeof caches !== 'undefined' && caches.default && request.method === 'GET';
-    const cacheKey = hasEdgeCache ? new Request(url.toString(), { method: 'GET' }) : null;
-    if (hasEdgeCache && !pathname.includes('/health') && !pathname.includes('/status') && pathname !== '/' && pathname !== '/demo') {
-      try {
-        const cached = await caches.default.match(cacheKey);
-        if (cached) {
-          const res = new Response(cached.body, cached);
-          res.headers.set('CF-Cache-Status', 'HIT');
-          res.headers.set('X-Edge-Cache', 'HIT (<2ms Anycast RAM)');
-          return res;
-        }
-      } catch (_) {}
-    }
-
-    // ── ROTA: ARQUIVOS ESTÁTICOS DO SITE PRÓPRIO (TEMPLATE PONTE API MARKETPLACE) ──
-    if (pathname === '/styles.css' || pathname === '/ponte-suite.css') {
+    // Sem cache HTTP compartilhado da API: a resposta traz auditoria/plano
+    // do solicitante. Cache verdadeiro fica em RAM/KV no servidor.
+    // ── ROTA: ARQUIVOS ESTÁTICOS DO SITE PRÓPRIO ──
+    if (pathname === '/styles.css' || pathname === '/suite.css') {
       return new Response(STYLES_CSS, {
         headers: {
           ...CORS_HEADERS,
@@ -430,8 +445,8 @@ export default {
       });
     }
 
-    if (pathname === '/brand/ozpro-mark.svg') {
-      return new Response(OZPRO_MARK_SVG, {
+    if (pathname === '/brand/ceps-mark.svg') {
+      return new Response(CEPS_MARK_SVG, {
         headers: {
           ...CORS_HEADERS,
           'Content-Type': 'image/svg+xml; charset=utf-8',
@@ -448,16 +463,16 @@ export default {
         cluster: 'Cloudflare Edge Anycast (vicknovais03.workers.dev)',
         version: env?.API_VERSION || '1.0.0',
         status: 'online',
-        autenticado: isPro,
+        base: { fonte: 'IBGE CNEFE 2022 (divulgacao 2024) + DNE/OpenCEP mesclados', gerada_em: '2026-11-11', shards_kv: 877, fallback_externo: false, atualizacao: 'CNEFE e estatico por censo; nenhuma edicao mais nova publicada pelo IBGE ate 2026-12-15' },
         recursos: [
-          'Consulta via KV se populado, com fallback BrasilAPI e ViaCEP',
+          'Consulta na base propria (shards KV CNEFE/DNE), sem fallback externo',
           'Geolog por dados de municípios integrados no Worker',
           'Hash Criptográfico de Auditoria (SHA-256 LGPD)'
         ],
         github: 'https://github.com/clepta2/ceps-pro'
       }, null, 2), {
         status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS }
       });
     }
 
@@ -504,7 +519,7 @@ export default {
       if (request.method !== 'POST') {
         return new Response(JSON.stringify({ ok: false, error: 'Use POST com um array "ceps".' }), {
           status: 405,
-          headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+          headers: { 'Content-Type': 'application/json; charset=utf-8', 'Allow': 'POST, OPTIONS', ...CORS_HEADERS }
         });
       }
 
@@ -528,6 +543,12 @@ export default {
         });
       }
 
+      // Lote custa 1 por item no limite (não 1 pela requisição inteira).
+      if (lista.length > 1 && !checkRateLimit(clientIp, maxReqs, 60000, lista.length - 1).ok) {
+        return new Response(JSON.stringify({ ok: false, error: 'Limite temporário de requisições excedido.' }), {
+          status: 429, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Retry-After': '60', ...CORS_HEADERS }
+        });
+      }
       const resultados = [];
       for (let i = 0; i < lista.length; i += 5) {
         const loteAtual = lista.slice(i, i + 5);
@@ -538,7 +559,7 @@ export default {
             return { cepInformado: String(item), ok: false, error: validacao.motivo };
           }
 
-          const dados = await resolverCep(cepLimpo, env);
+          const dados = await resolverCep(cepLimpo, env, ctx);
           if (!dados) {
             return { cep: cepLimpo, ok: false, error: 'CEP não localizado na base postal nacional.' };
           }
@@ -571,18 +592,57 @@ export default {
       const cidadeParam = url.searchParams.get('cidade') || '';
       const logradouroParam = url.searchParams.get('logradouro') || url.searchParams.get('rua') || '';
 
-      let resultados = [];
-      if (ufParam && cidadeParam && logradouroParam) {
-        try {
-          const resVia = await fetch(`https://viacep.com.br/ws/${encodeURIComponent(ufParam)}/${encodeURIComponent(cidadeParam)}/${encodeURIComponent(logradouroParam)}/json/`, {
-            headers: { 'Accept': 'application/json' }
-          });
-          if (resVia.ok) {
-            const data = await resVia.json();
-            if (Array.isArray(data)) resultados = data;
-          }
-        } catch (_) {}
+      if (!/^[A-Z]{2}$/.test(ufParam) || cidadeParam.trim().length < 3 || logradouroParam.trim().length < 3) {
+        return new Response(JSON.stringify({ ok: false, error: 'Informe uf (2 letras), cidade e logradouro com ao menos 3 caracteres.' }), {
+          status: 400, headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+        });
       }
+      // Busca reversa é a rota mais enumerável: custa 5 no limite.
+      if (!checkRateLimit(clientIp, maxReqs, 60000, 4).ok) {
+        return new Response(JSON.stringify({ ok: false, error: 'Limite temporário de requisições excedido.' }), {
+          status: 429, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Retry-After': '60', ...CORS_HEADERS }
+        });
+      }
+      let resultados = [];
+      try {
+        const norm = (t) => String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
+        const cidadeN = norm(cidadeParam), ruaN = norm(logradouroParam);
+        const faixas = FAIXAS_ESTADOS_BRASIL.filter(f => f.uf === ufParam);
+        const prefixos = [];
+        for (const f of faixas) {
+          const a = Math.floor(f.min/100000), b = Math.floor(f.max/100000);
+          for (let p=a;p<=b;p++) prefixos.push(String(p).padStart(3,'0'));
+        }
+        // Base propria: varre shards da UF (lotes paralelos, teto antiabuso) ate 20 resultados.
+        for (let k=0;k<prefixos.length && resultados.length<20 && k<160;k+=10) {
+          const lote = prefixos.slice(k,k+10);
+          const shards = await Promise.all(lote.map(async (prefixo) => {
+            let shard = SHARD_CACHE.get(prefixo);
+            if (!shard && env && env.CEPS_SHARDS_KV) {
+              try {
+                const buf = await env.CEPS_SHARDS_KV.get(`${prefixo}.json.gz`, 'arrayBuffer');
+                if (buf) {
+                  const stream = new Response(buf).body.pipeThrough(new DecompressionStream('gzip'));
+                  shard = await new Response(stream).json();
+                  if (SHARD_CACHE.size >= 32) SHARD_CACHE.delete(SHARD_CACHE.keys().next().value);
+                  SHARD_CACHE.set(prefixo, shard);
+                }
+              } catch (_) {}
+            }
+            return shard;
+          }));
+          for (const shard of shards) {
+            if (!shard) continue;
+            for (const [cepKey, hit] of Object.entries(shard)) {
+              if (resultados.length>=20) break;
+              if ((hit.u||'').toUpperCase()!==ufParam) continue;
+              if (norm(hit.c)!==cidadeN) continue;
+              if (!norm(hit.l).includes(ruaN)) continue;
+              resultados.push({ cep: `${cepKey.slice(0,5)}-${cepKey.slice(5)}`, logradouro: hit.l||'', complemento: '', bairro: hit.b||'', localidade: hit.c||'', cidade: hit.c||'', uf: hit.u||'', ibge: hit.i||null, fonte: 'ceps_shards_kv' });
+            }
+          }
+        }
+      } catch (_) {}
 
       return new Response(JSON.stringify({
         ok: true,
@@ -618,8 +678,13 @@ export default {
         });
       }
 
-      const resA = await resolverCep(cleanA, env);
-      const resB = await resolverCep(cleanB, env);
+      if (!checkRateLimit(clientIp, maxReqs, 60000, 1).ok) {
+        return new Response(JSON.stringify({ ok: false, error: 'Limite temporário de requisições excedido.' }), {
+          status: 429, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Retry-After': '60', ...CORS_HEADERS }
+        });
+      }
+      const resA = await resolverCep(cleanA, env, ctx);
+      const resB = await resolverCep(cleanB, env, ctx);
 
       if (!resA || !resB) {
         return new Response(JSON.stringify({ ok: false, error: 'Um ou ambos os CEPs n?o puderam ser localizados.' }), {
@@ -696,7 +761,7 @@ export default {
         });
       }
 
-      const resultado = await resolverCep(cepClean, env);
+      const resultado = await resolverCep(cepClean, env, ctx);
       if (!resultado) {
         return new Response(JSON.stringify({
           ok: false,
@@ -725,23 +790,18 @@ export default {
         ...resultado,
         ...(numCasa ? { numeroInformado: numCasa, numeroExisteNaRua: numExisteNaRua } : {}),
         auditoria,
-        plano: isPro ? 'Pro' : 'Gratuito (1 req/s)'
+        plano: isPro ? 'Pro' : 'Gratuito'
       };
 
       const response = new Response(JSON.stringify(payload, null, 2), {
         status: 200,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400',
-          'CF-Cache-Status': 'MISS',
-          'X-Edge-Cache': 'MISS (Anycast origin)',
+          'Cache-Control': 'private, max-age=300',
           'X-Audit-Hash': auditoria.hash,
           ...CORS_HEADERS
         }
       });
-      if (hasEdgeCache && ctx && typeof ctx.waitUntil === 'function') {
-        ctx.waitUntil(caches.default.put(cacheKey, response.clone()));
-      }
       return response;
     }
 
@@ -749,6 +809,114 @@ export default {
       status: 404,
       headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
     });
+  }
+};
+
+
+// ─── Wrapper cota/cache (2026-12-15) ─────────────────────────────────────
+// X-RateLimit em TODA resposta. O contador continua o do worker interno
+// (60/min anonimo, 300/min Pro, health 120/min em balde proprio; lote/busca
+// custam mais). O wrapper le o balde depois da resposta (remaining real,
+// ja com custo extra) e conta os casos que o interno recusava antes de
+// contar (405/413). OPTIONS nao conta.
+// Cache: o dado do CEP e publico, mas a resposta traz auditoria/plano do
+// solicitante, entao o cache compartilhado guarda SO o payload publico
+// (sem auditoria/plano/numero, e so GET anonimo sem num) e cada HIT repoe
+// auditoria fresca; a resposta final segue private. Rotas publicas sem
+// auditoria (validar/busca/distancia) ganham Cache-Control publico.
+// POST de consulta mantido por compatibilidade (declarado nas rotas),
+// sem mutacao, private/no-store.
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const pathname = url.pathname.replace(/\/$/, '') || '/';
+    const apiKey = request.headers.get('x-api-key') ||
+                   request.headers.get('Authorization')?.replace(/^Bearer\s+/i, '') || '';
+    const isPro = isProKey(String(apiKey).trim(), env, ['API_KEY', 'PRO_KEY']);
+    const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+    const isHealth = pathname === '/health' || pathname === '/status';
+    const limit = isHealth ? 120 : (isPro ? 300 : 60);
+    const bucketKey = isHealth ? `health:${clientIp}` : clientIp;
+    const peek = () => {
+      const e = ipBuckets.get(bucketKey);
+      if (!e || Date.now() > e.resetAt) return { remaining: limit, resetAt: Date.now() + 60000 };
+      return { remaining: Math.max(0, limit - e.count), resetAt: e.resetAt };
+    };
+    const finish = (response, extra = {}) => {
+      const rl = peek();
+      const headers = new Headers(response.headers);
+      headers.set('X-RateLimit-Limit', String(limit));
+      headers.set('X-RateLimit-Remaining', String(rl.remaining));
+      headers.set('X-RateLimit-Reset', String(Math.max(1, Math.ceil((rl.resetAt - Date.now()) / 1000))));
+      headers.set('X-Content-Type-Options', 'nosniff');
+      if (response.status === 429) headers.set('Retry-After', headers.get('X-RateLimit-Reset'));
+      if (response.status >= 400 && !headers.get('Cache-Control')) headers.set('Cache-Control', 'no-store');
+      for (const [k, v] of Object.entries(extra)) headers.set(k, v);
+      return new Response(response.body, { status: response.status, headers });
+    };
+
+    if (request.method === 'OPTIONS') {
+      const inner = await workerInner.fetch(request, env, ctx);
+      return finish(inner);
+    }
+
+    // Cache compartilhado do payload publico do CEP (GET anonimo, sem num).
+    const cepMatch = pathname.match(/^\/api\/ceps?\/(\d{8})$/);
+    const cacheable = request.method === 'GET' && cepMatch && !apiKey &&
+      !url.searchParams.get('num') && !url.searchParams.get('numero');
+    const cache = typeof caches !== 'undefined' && caches.default ? caches.default : null;
+    const cacheKey = cacheable ? `${url.origin}/api/cep/${cepMatch[1]}?__v=v1-20261215-publico` : null;
+    if (cacheable && cache) {
+      const hit = await cache.match(cacheKey);
+      if (hit) {
+        checkRateLimit(clientIp, limit, 60000);
+        const publico = await hit.json();
+        const auditoria = await gerarHashAuditoria('cep', cepMatch[1], request);
+        const payload = { ...publico, auditoria, plano: 'Gratuito' };
+        return finish(new Response(JSON.stringify(payload, null, 2), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'private, max-age=300',
+            'X-Audit-Hash': auditoria.hash,
+            ...CORS_HEADERS
+          }
+        }), { 'X-Cache': 'HIT' });
+      }
+    }
+
+    const inner = await workerInner.fetch(request, env, ctx);
+    // 405/413 eram recusados antes de contar: contam aqui (antiabuso).
+    if (inner.status === 405 || inner.status === 413) checkRateLimit(bucketKey, limit, 60000);
+
+    const extra = {};
+    if (cacheable && inner.status === 200) extra['X-Cache'] = 'MISS';
+    if (request.method === 'GET' && inner.status === 200 && !apiKey) {
+      if (pathname === '/api/validar-cep' || pathname === '/api/cep/validar')
+        extra['Cache-Control'] = 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400';
+      else if (pathname === '/api/cep/busca' || pathname === '/api/busca-cep')
+        extra['Cache-Control'] = 'public, max-age=300, s-maxage=3600, stale-while-revalidate=3600';
+      else if (pathname === '/api/cep/distancia' || pathname === '/api/distancia-cep')
+        extra['Cache-Control'] = 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400';
+    }
+    if (request.method === 'POST' && inner.status < 400 && !inner.headers.get('Cache-Control'))
+      extra['Cache-Control'] = 'private, no-store';
+
+    if (cacheable && cache && inner.status === 200) {
+      const clone = inner.clone();
+      const store = (async () => {
+        try {
+          const payload = await clone.json();
+          delete payload.auditoria; delete payload.plano;
+          delete payload.numeroInformado; delete payload.numeroExisteNaRua;
+          await cache.put(cacheKey, new Response(JSON.stringify(payload), {
+            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, s-maxage=86400' }
+          }));
+        } catch (_) {}
+      })();
+      if (ctx && ctx.waitUntil) ctx.waitUntil(store); else await store;
+    }
+    return finish(inner, extra);
   }
 };
 

@@ -85,10 +85,31 @@ assert(limiteResponse.status === 413, 'O lote gratuito acima de cinco itens é r
 const metodoResponse = await worker.fetch(new Request('https://api.test/api/cep/lote'), {});
 assert(metodoResponse.status === 405, 'A rota de lote exige POST');
 
-console.log(`\n📊 Resultado: ${passed} passaram, ${failed} falharam.\n`);
-
-if (failed > 0) {
-  process.exit(1);
-} else {
-  console.log('🎉 Todos os testes unitários do CEP & Geolog Pro passaram com 100% de sucesso!');
+// 4. Antiabuso: 405 e chave falsa não eleva
+console.log('\n--- 4. Antiabuso (405 / chave falsa) ---');
+for (const metodo of ['PUT', 'DELETE', 'PATCH']) {
+  const r = await worker.fetch(new Request('https://api.test/api/cep/01310100', {
+    method: metodo, headers: { 'CF-Connecting-IP': '203.0.113.10' }
+  }), {});
+  assert(r.status === 405, `${metodo} responde 405`);
+  assert((r.headers.get('allow') || '').includes('GET'), `${metodo} traz Allow`);
+  assert((r.headers.get('cache-control') || '').includes('no-store'), `${metodo} é no-store`);
+  assert(r.headers.get('x-ratelimit-limit') === '60', `${metodo} traz X-RateLimit-Limit 60`);
 }
+for (const chave of ['cep_pro_falsa', 'master_falsa', 'cep_live_falsa']) {
+  const r = await worker.fetch(new Request('https://api.test/api/validar-cep?cep=01310100', {
+    headers: { 'CF-Connecting-IP': '203.0.113.11', 'x-api-key': chave }
+  }), {});
+  assert(r.status === 200 && r.headers.get('x-ratelimit-limit') === '60',
+    `chave falsa ${chave} não eleva limite (segue 60)`);
+}
+const loteFalso = await worker.fetch(new Request('https://api.test/api/cep/lote', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.12', 'Authorization': 'Bearer master_falsa' },
+  body: JSON.stringify({ ceps: Array(6).fill('01310100') })
+}), {});
+assert(loteFalso.status === 413, 'lote de 6 com chave falsa segue no teto gratuito (413)');
+
+console.log(`\n📊 Resultado: ${passed} passaram, ${failed} falharam.\n`);
+if (failed > 0) process.exit(1);
+console.log('🎉 Todos os testes unitários do CEP & Geolog Pro passaram!');
